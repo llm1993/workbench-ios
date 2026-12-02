@@ -111,6 +111,8 @@ final class ReaderLoadingTests: XCTestCase {
         XCTAssertEqual(store.pendingCloudWrites, 1)
         XCTAssertEqual(database.entry(id: id)?.isRead, true)
         XCTAssertEqual(database.entry(id: id)?.isStarred, true)
+        XCTAssertNil(store.banner)
+        XCTAssertEqual(store.scopeSubtitle, "正在显示本机缓存 · 1 项待同步")
         let folder = try XCTUnwrap(store.workspace?.folder)
         let queued = try XCTUnwrap(CloudJournal(folder: folder).state(id))
         XCTAssertTrue(queued["read"].flag)
@@ -119,6 +121,7 @@ final class ReaderLoadingTests: XCTestCase {
         gate.online = true
         await store.refreshCloud(fetch: false)
         XCTAssertEqual(store.pendingCloudWrites, 0)
+        XCTAssertFalse(store.cloudOffline)
         XCTAssertTrue(CloudJournal(folder: folder).operations.isEmpty)
         XCTAssertFalse(gate.requests.contains { $0.path == "/api/weidu/entries/1" })
         let sent = try XCTUnwrap(gate.requests.first { $0.path == "/api/weidu/entries/1/state" && $0.online })
@@ -135,6 +138,19 @@ final class ReaderLoadingTests: XCTestCase {
         XCTAssertTrue(store.readerHTML.contains("已缓存原文 1"))
         try await Task.sleep(nanoseconds: 450_000_000)
         XCTAssertFalse(gate.requests.contains { $0.path == "/api/weidu/entries/1" || $0.path == "/api/weidu/entries/1/fulltext" })
+    }
+
+    @MainActor func testAutomaticFulltextFailureKeepsSourceWithoutBanner() async throws {
+        let gate = ReaderBodyGate(), (store, database, _) = try make(gate)
+        defer { store.closeReader(); gate.failOutstandingRequests() }
+        store.open(try XCTUnwrap(database.entry(id: Database.cloudID(1))))
+        let fetch = Task { await store.extractFulltext(automatic: true) }
+        try await waitUntil { gate.waiting["/api/weidu/entries/1/fulltext"] != nil }
+        gate.fail("/api/weidu/entries/1/fulltext")
+        await fetch.value
+        XCTAssertFalse(store.readerLoadingFulltext)
+        XCTAssertTrue(store.readerHTML.contains("已缓存原文 1"))
+        XCTAssertNil(store.banner)
     }
     @MainActor func testMissingBodyIsFetchedOnceEvenWhenServerOnlyHasSummary() async throws {
         let gate = ReaderBodyGate(), (store, database, _) = try make(gate, cached: false)
@@ -176,6 +192,7 @@ final class ReaderLoadingTests: XCTestCase {
         XCTAssertTrue(store.readerHTML.contains("已同步原文"))
         XCTAssertFalse(store.readerLoadingFulltext)
         XCTAssertFalse(store.readerLoadingBody)
+        XCTAssertFalse(store.readerBodyUnavailable)
     }
     @MainActor func testFailedCloudReadStopsLoadingAndKeepsCachedArticle() async throws {
         let gate = ReaderBodyGate(), (store, database, _) = try make(gate)
@@ -187,7 +204,14 @@ final class ReaderLoadingTests: XCTestCase {
         await refresh.value
         XCTAssertFalse(store.readerLoadingBody)
         XCTAssertTrue(store.readerHTML.contains("已缓存原文 1"))
-        XCTAssertTrue(store.banner?.text.contains("保留已缓存内容") == true)
+        XCTAssertNil(store.banner)
+        XCTAssertTrue(store.readerBodyUnavailable)
+        let retry = Task { await store.refreshReaderBody() }
+        try await waitUntil { gate.waiting["/api/weidu/entries/1"] != nil }
+        try gate.finish("/api/weidu/entries/1", entry: entry(1, source: "<p>已恢复同步</p>"))
+        await retry.value
+        XCTAssertFalse(store.readerBodyUnavailable)
+        XCTAssertTrue(store.readerHTML.contains("已恢复同步"))
     }
     @MainActor func testOldBodyResponseCannotClearNewArticlesLoadingState() async throws {
         let gate = ReaderBodyGate(), (store, database, _) = try make(gate, cached: false)

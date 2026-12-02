@@ -1,0 +1,73 @@
+import SwiftUI
+import UIKit
+import WebKit
+import XCTest
+@testable import WeiduKit
+
+final class ReaderWebRecoveryTests: XCTestCase {
+    @MainActor
+    func testTerminatedBackgroundReaderRedrawsCachedArticleAndRestoresScroll() async throws {
+        let article = "<h1>Cached article</h1>" + String(repeating: "<p>A line of article content.</p>", count: 200)
+        var loading = true
+        var failure: String?
+        func reader(_ phase: ScenePhase) -> ReaderWebView {
+            ReaderWebView(html: article, contentID: "cached", baseURL: nil, scenePhase: phase,
+                nextPage: nil, previousPage: nil, turnRequest: nil, onTurn: { _, _ in false },
+                onReaderAction: { _ in }, onOpenExternal: { _ in }, onBackDrag: { _ in },
+                onBackEnd: { _, _, _ in }, onOriginalDrag: { _ in }, onOriginalEnd: { _, _, _ in },
+                onPullActive: { _ in }, onProgress: { _ in }, onShowHeader: { _ in }, retryRequest: nil,
+                onContentLoading: { _, active, error in loading = active; failure = error })
+        }
+        let coordinator = reader(.active).makeCoordinator()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer {
+            coordinator.invalidate()
+            window.isHidden = true
+            previousWindow?.makeKey()
+        }
+        let container = controller.view!
+        coordinator.install(in: container)
+        let original = try XCTUnwrap(container.subviews.compactMap { $0 as? WKWebView }.first)
+        try await waitFor { !loading && original.scrollView.contentSize.height > original.bounds.height }
+        XCTAssertNil(failure)
+        let scroll = original.scrollView
+        let target = (scroll.contentSize.height - scroll.bounds.height) * 0.45
+        scroll.setContentOffset(CGPoint(x: 0, y: target), animated: false)
+        // The KVO callback records progress on the next main-queue turn.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        coordinator.update(reader(.background))
+        coordinator.webViewWebContentProcessDidTerminate(original)
+        XCTAssertTrue(original.superview === container, "Recovery waits until the reader is active again")
+        coordinator.update(reader(.active))
+        let restored = try XCTUnwrap(container.subviews.compactMap { $0 as? WKWebView }.first)
+        XCTAssertFalse(restored === original)
+        try await waitFor { !loading && restored.alpha == 1 }
+        XCTAssertNil(failure)
+        XCTAssertTrue(restored.isUserInteractionEnabled)
+        XCTAssertEqual(restored.scrollView.contentOffset.y, target, accuracy: 20)
+        let title = try await restored.evaluateJavaScript("document.querySelector('h1').textContent", in: nil, contentWorld: .defaultClient)
+        XCTAssertEqual(title as? String, "Cached article")
+        coordinator.webViewWebContentProcessDidTerminate(original)
+        XCTAssertTrue(restored.superview === container, "An old web view cannot disrupt the recovered reader")
+    }
+
+    @MainActor
+    private func waitFor(_ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(8)
+        while !condition() {
+            guard Date() < deadline else {
+                XCTFail("Reader WebKit recovery did not settle.")
+                throw URLError(.timedOut)
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+}

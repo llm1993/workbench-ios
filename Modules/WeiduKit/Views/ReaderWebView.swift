@@ -26,6 +26,7 @@ struct ReaderWebView: UIViewRepresentable {
     let html: String
     let contentID: String
     let baseURL: URL?
+    let scenePhase: ScenePhase
     let nextPage: ReaderPage?
     let previousPage: ReaderPage?
     let turnRequest: ReaderTurnRequest?
@@ -74,6 +75,11 @@ struct ReaderWebView: UIViewRepresentable {
         private var invalidated = false
         private var lastRetryRequest: UUID?
         private var restoredProgress: CGFloat?
+        private var lastReadPosition: (contentID: String, progress: CGFloat)?
+        private var wasBackgrounded = false
+        private var needsRecovery = false
+        private var recovering = false
+        private var renderTimeout: DispatchWorkItem?
         private var previousSnapshot: UIView?
         private var observation: NSKeyValueObservation?
         private var phase: Phase = .idle
@@ -183,33 +189,40 @@ struct ReaderWebView: UIViewRepresentable {
         func update(_ parent: ReaderWebView) {
             guard !invalidated else { return }
             self.parent = parent
+            if parent.scenePhase == .background {
+                wasBackgrounded = true
+                renderTimeout?.cancel()
+            }
+            if parent.scenePhase == .active, needsRecovery {
+                wasBackgrounded = false
+                recoverDocument()
+                return
+            }
+            if parent.scenePhase == .active, wasBackgrounded, phase != .idle { resetTurn() }
             if phase == .entering, parent.contentID == stagedPage?.id {
                 promoteStagedPage()
             } else if phase == .idle, !parent.html.isEmpty,
                       loadedHTML != parent.html || loadedContentID != parent.contentID || lastRetryRequest != parent.retryRequest, let web = webView {
+                renderTimeout?.cancel()
+                recovering = false
                 // Full-text extraction and typography changes preserve reading position.
-                animator?.stopAnimation(true)
-                animator = nil
-                preparationTimeout?.cancel()
-                discardStagedPage()
-                phase = .idle
-                direction = nil
-                hint.alpha = 0
-                DispatchQueue.main.async { [weak self] in self?.parent.onPullActive(false) }
                 capturePreviousPage()
                 if loadedContentID == parent.contentID {
                     let range = max(1, web.scrollView.contentSize.height - web.scrollView.bounds.height)
                     restoredProgress = min(1, max(0, web.scrollView.contentOffset.y / range))
                 } else { restoredProgress = nil }
-                web.transform = .identity
-                web.alpha = 1
-                web.isUserInteractionEnabled = true
+                resetTurn()
                 loadedHTML = parent.html
                 loadedContentID = parent.contentID
                 lastRetryRequest = parent.retryRequest
                 resetPosition()
                 beginRendering()
                 activeNavigation = web.loadHTMLString(parent.html, baseURL: parent.baseURL)
+            }
+            if parent.scenePhase == .active, wasBackgrounded {
+                wasBackgrounded = false
+                if rendering.loading { watchRender() }
+                else { checkVisibleDocument() }
             }
             if (phase == .dragging || phase == .waiting), let direction { stagePage(for: direction) }
             if let request = parent.turnRequest, request.id != lastRequest {
@@ -416,6 +429,8 @@ struct ReaderWebView: UIViewRepresentable {
 
         private func promoteStagedPage() {
             guard let stage = stagingWebView, let page = stagedPage, let direction else { return }
+            renderTimeout?.cancel()
+            recovering = false
             previousSnapshot?.removeFromSuperview(); previousSnapshot = nil
             observation?.invalidate()
             webView?.navigationDelegate = nil
@@ -432,6 +447,7 @@ struct ReaderWebView: UIViewRepresentable {
             stagedPage = nil
             stagedReady = false
             resetPosition()
+            lastReadPosition = (page.id, 0)
             stage.isUserInteractionEnabled = false
             stage.accessibilityElementsHidden = false
             stage.transform = UIAccessibility.isReduceMotionEnabled ? .identity : CGAffineTransform(translationX: 0, y: -direction.sign * stage.bounds.height * 0.18)
@@ -569,6 +585,7 @@ struct ReaderWebView: UIViewRepresentable {
 
         private func completeNavigation(_ webView: WKWebView, revision: UUID) {
             activeNavigation = nil
+            webView.isUserInteractionEnabled = true
             if let progress = restoredProgress {
                 let scroll = webView.scrollView
                 scroll.setContentOffset(CGPoint(x: 0, y: progress * max(0, scroll.contentSize.height - scroll.bounds.height)), animated: false)
@@ -594,8 +611,103 @@ struct ReaderWebView: UIViewRepresentable {
             handleScroll(webView.scrollView)
             revealPage { [weak self] in
                 guard let self, !self.invalidated, self.rendering.finish(revision) else { return }
+                self.renderTimeout?.cancel()
+                self.recovering = false
                 self.reportRendering()
             }
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard !invalidated else { return }
+            if webView === stagingWebView {
+                discardStagedPage()
+                if phase == .waiting || phase == .leaving || phase == .entering {
+                    resetTurn()
+                    update(parent)
+                }
+            } else if webView === self.webView {
+                needsRecovery = true
+                if parent.scenePhase == .active { recoverDocument() }
+            }
+        }
+
+        private func checkVisibleDocument() {
+            guard rendering.failure == nil, phase == .idle, let web = webView else { return }
+            let revision = rendering.revision
+            web.evaluateJavaScript("(document.querySelector('body h1')?.getClientRects().length || 0) > 0", in: nil, in: .defaultClient) { [weak self, weak web] result in
+                guard let self, let web, !self.invalidated, web === self.webView, self.parent.scenePhase == .active,
+                      self.phase == .idle, self.rendering.revision == revision else { return }
+                switch result {
+                case .success(let hasTitle) where (hasTitle as? Bool) == false:
+                    self.recoverDocument()
+                case .failure(let error) where (error as? WKError)?.code == .webContentProcessTerminated:
+                    self.recoverDocument()
+                default: break
+                }
+            }
+        }
+
+        private func recoverDocument() {
+            needsRecovery = false
+            guard let container, !parent.html.isEmpty else { return }
+            if recovering {
+                failRendering()
+                return
+            }
+            let progress = lastReadPosition?.contentID == parent.contentID ? lastReadPosition?.progress : nil
+            recovering = true
+            renderTimeout?.cancel()
+            resetTurn()
+            previousSnapshot?.removeFromSuperview()
+            previousSnapshot = nil
+            webView?.navigationDelegate = nil
+            webView?.uiDelegate = nil
+            webView?.stopLoading()
+            webView?.removeFromSuperview()
+
+            let web = makeWebView()
+            container.insertSubview(web, belowSubview: hint)
+            webView = web
+            web.alpha = 0
+            web.isUserInteractionEnabled = false
+            attach(to: web)
+            loadedHTML = parent.html
+            loadedContentID = parent.contentID
+            lastRetryRequest = parent.retryRequest
+            restoredProgress = progress
+            resetPosition()
+            beginRendering()
+            activeNavigation = web.loadHTMLString(parent.html, baseURL: parent.baseURL)
+            watchRender()
+        }
+
+        private func watchRender() {
+            renderTimeout?.cancel()
+            let revision = rendering.revision
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, !self.invalidated, self.parent.scenePhase == .active,
+                      self.rendering.revision == revision, self.rendering.loading else { return }
+                if self.recovering { self.failRendering() }
+                else { self.recoverDocument() }
+            }
+            renderTimeout = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: timeout)
+        }
+
+        private func resetTurn() {
+            animator?.stopAnimation(true)
+            animator = nil
+            preparationTimeout?.cancel()
+            discardStagedPage()
+            phase = .idle
+            direction = nil
+            targetID = nil
+            ready = false
+            hint.alpha = 0
+            webView?.transform = .identity
+            webView?.alpha = 1
+            webView?.isUserInteractionEnabled = true
+            DispatchQueue.main.async { [weak self] in self?.parent.onPullActive(false) }
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { navigationFailed(webView, navigation) }
@@ -606,21 +718,32 @@ struct ReaderWebView: UIViewRepresentable {
             if web === stagingWebView {
                 discardStagedPage()
                 if phase == .waiting { rebound() }
-            } else if web === webView, navigation === activeNavigation {
-                activeNavigation = nil
-                web.alpha = 1
-                web.isUserInteractionEnabled = false
-                // Leave the previous snapshot visible until an explicit retry succeeds.
-                rendering.finish(rendering.revision, failure: "正文显示未完成")
-                reportRendering()
+            } else if web === webView, let activeNavigation, navigation === activeNavigation {
+                failRendering()
             }
         }
 
+        private func failRendering() {
+            guard rendering.failure == nil else { return }
+            renderTimeout?.cancel()
+            activeNavigation = nil
+            webView?.stopLoading()
+            webView?.alpha = 1
+            webView?.isUserInteractionEnabled = false
+            if !rendering.loading { rendering.begin(contentID: loadedContentID) }
+            rendering.finish(rendering.revision, failure: "正文显示未完成")
+            reportRendering()
+        }
+
         private func handleScroll(_ scroll: UIScrollView) {
-            guard activeNavigation == nil, phase == .idle else { return }
+            guard activeNavigation == nil, phase == .idle, rendering.failure == nil, !needsRecovery else { return }
             let offset = scroll.contentOffset.y
             let range = max(1, scroll.contentSize.height - scroll.bounds.height)
-            let progress = Int(min(1, max(0, offset / range)) * 100)
+            let fraction = min(1, max(0, offset / range))
+            if parent.scenePhase == .active, scroll.contentSize.height > 0 {
+                lastReadPosition = (loadedContentID, fraction)
+            }
+            let progress = Int(fraction * 100)
             if progress != lastProgress { lastProgress = progress; parent.onProgress(Double(progress) / 100) }
             let delta = offset - lastOffset
             lastOffset = offset
@@ -642,6 +765,7 @@ struct ReaderWebView: UIViewRepresentable {
         func invalidate() {
             invalidated = true
             rendering.invalidate()
+            renderTimeout?.cancel()
             previousSnapshot?.removeFromSuperview(); previousSnapshot = nil
             animator?.stopAnimation(true)
             animator = nil

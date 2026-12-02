@@ -160,7 +160,7 @@ struct ArticleRowSurface: ViewModifier {
     }
 }
 
-struct EntryRow: View, Equatable {
+struct EntryRow: View {
     let entry: Entry
     let settings: AppSettings
     var previewImage = false
@@ -182,6 +182,9 @@ struct EntryRow: View, Equatable {
                 Text(entry.displayTitle)
                     .font(.system(size: settings.listTitleSize, weight: entry.isRead ? .regular : .medium))
                     .foregroundStyle(entry.isRead ? Theme.text2 : Theme.text)
+                    // Rebuild only the title when its read style changes, not
+                    // the cell, swipe actions or cached thumbnail.
+                    .id(entry.isRead)
                     .lineLimit(nil)
                     .lineSpacing(settings.density == .expansive ? 2 : 3)
                     .multilineTextAlignment(.leading)

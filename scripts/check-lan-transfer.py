@@ -81,7 +81,7 @@ class LANProtocolChecks(unittest.TestCase):
         self.assertIn('store.lanTransfers.setForeground', app)
         project = (ROOT / 'project.yml').read_text(encoding='utf-8')
         self.assertIn('NSLocalNetworkUsageDescription:', project)
-        self.assertIn('NSBonjourServices: ["_workbench._tcp"]', project)
+        self.assertIn('NSBonjourServices: ["_workbench._tcp", "_wbterminal._tcp"]', project)
         self.assertNotIn('UIBackgroundModes', project)
 
     def test_pending_intents_deletion_markers_and_one_shot_cloud_request(self):

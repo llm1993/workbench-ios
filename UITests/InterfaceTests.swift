@@ -31,9 +31,21 @@ final class InterfaceTests: XCTestCase {
     }
     func testHome() {
         let app = launch()
-        XCTAssertTrue(app.staticTexts["日常应用"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["home-local-tools"].waitForExistence(timeout: 15))
         capture(app, name: "home-light")
     }
+    func testTerminalTileOpensSignedOutPromptAndReturnsHome() {
+        let app = launch(extraArguments: ["--preview-signed-out"])
+        let tile = app.buttons["home-app-terminal"]
+        XCTAssertTrue(tile.waitForExistence(timeout: 15))
+        XCTAssertTrue(tile.label.contains("终端"))
+        XCTAssertFalse(tile.label.contains("Claude"))
+        tile.tap()
+        XCTAssertTrue(app.staticTexts["先登录工作台"].waitForExistence(timeout: 10))
+        app.buttons["module-exit"].tap()
+        XCTAssertTrue(app.staticTexts["home-local-tools"].waitForExistence(timeout: 8))
+    }
+
     func testHomeLayoutShowsEachAppName() {
         let app = launch()
         let settings = app.buttons["账户与设置"]
@@ -61,7 +73,7 @@ final class InterfaceTests: XCTestCase {
             app.buttons["文章操作"].tap()
             app.buttons["返回应用首页"].tap()
         } else { app.buttons["module-exit"].tap() }
-        let home = app.staticTexts["日常应用"]
+        let home = app.staticTexts["home-local-tools"]
         let visible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in home.isHittable }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 8), .completed)
     }
@@ -577,6 +589,27 @@ final class InterfaceTests: XCTestCase {
         XCTAssertFalse(app.buttons[firstID].exists)
         XCTAssertEqual(app.buttons[secondID].value as? String, "未读")
         capture(app, name: "weidu-double-tap-top-hide-read")
+
+        func assertVisibleRowsAreUnread() {
+            let visible = rows.allElementsBoundByIndex.filter(\.isHittable)
+            XCTAssertFalse(visible.isEmpty)
+            for row in visible { XCTAssertEqual(row.value as? String, "未读", row.identifier) }
+        }
+        // With scroll-to-read off, recycling cells after hiding a read row
+        // must not make another article inherit that row's state.
+        for _ in 0..<2 {
+            list.swipeUp(velocity: .slow)
+            assertVisibleRowsAreUnread()
+        }
+        capture(app, name: "weidu-double-tap-unread-after-cell-reuse")
+        list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+            .press(forDuration: 0.05, thenDragTo: list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.53)))
+        XCTAssertTrue(app.buttons["tab-articles"].isHittable)
+        app.buttons["tab-articles"].doubleTap()
+        let returnedAgain = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in app.buttons[secondID].isHittable }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [returnedAgain], timeout: 5), .completed)
+        XCTAssertFalse(app.buttons[firstID].exists)
+        assertVisibleRowsAreUnread()
     }
 
     func testReaderForegroundKeepsTheVisibleArticlePosition() {

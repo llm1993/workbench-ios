@@ -21,6 +21,7 @@ struct WorkspaceModule: Codable, Identifiable {
         case "salary": return "yensign.circle"
         case "localReader": return "text.book.closed"
         case "lan": return "arrow.left.arrow.right"
+        case "terminal": return "terminal"
         default: return "square.grid.2x2"
         }
     }
@@ -41,7 +42,7 @@ struct WorkspaceAppLayout: Decodable {
 }
 
 enum WorkspaceApp: String, Identifiable, CaseIterable {
-    case youshu, weidu, clip, stock, mortgage, salary, localReader, lan
+    case youshu, weidu, clip, stock, mortgage, salary, localReader, lan, terminal
     var id: String { rawValue }
 }
 
@@ -85,6 +86,7 @@ struct WorkspaceView: View {
             modules.append(WorkspaceModule(key: "mortgage", name: "房贷试算", desc: "月供 · 还款计划 · 提前还款", hidden: false))
         }
         modules.append(WorkspaceModule(key: "localReader", name: "本机阅读库", desc: "订阅 RSS · 阅读已缓存的文章", hidden: false))
+        modules.append(WorkspaceModule(key: "terminal", name: "终端", desc: "加密连接到已配对的 Windows 电脑", hidden: false))
         if let account = store.account, account.key.count == 32, account.keyInfo.key_id != nil, !store.needsUnlock {
             modules.append(WorkspaceModule(key: "lan", name: "局域网直传", desc: "与同一局域网内的电脑加密互传", hidden: false))
         }
@@ -122,6 +124,7 @@ struct WorkspaceView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 Text("本机工具").font(.subheadline).foregroundStyle(Theme.text2)
+                    .accessibilityIdentifier("home-local-tools")
                 moduleGrid(localModules)
                 if store.account == nil {
                     Button("登录工作台", systemImage: "person.crop.circle") { login = true }

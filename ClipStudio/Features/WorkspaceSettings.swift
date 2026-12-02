@@ -30,7 +30,7 @@ struct WorkspaceSettingsView: View {
                     Section("管理") {
                         NavigationLink("邀请"){InvitesView()}
                         NavigationLink("用户与应用权限"){UsersView()}
-                        NavigationLink("值守与代理"){AdminStatusView()}
+                        NavigationLink("值守"){AdminStatusView()}
                     }
                 }
                 Section("关于") {
@@ -252,47 +252,48 @@ struct UsersView:View{
 }
 extension JSONValue{var moduleKey:String{self["key"].text}}
 
-struct AdminStatusView:View{
-    @EnvironmentObject private var store:ClipStore
-    @State private var status:JSONValue = .null
-    @State private var proxy:JSONValue = .null
-    @State private var failure:String?
-    @State private var hours:Int?
-    @State private var busy=false
-    var body:some View{
-        List{
-            if let failure{NativeFailure(message:failure)}
-            Section("值守"){
-                LabeledContent("整体状态",value:status["overall"]["text"].text)
-                ForEach([("c5","C5"),("redmi","红米")],id:\.0){k,title in
-                    DisclosureGroup(title) {
-                        if !status[k]["error"].text.isEmpty {Text(status[k]["error"].text).foregroundStyle(.red)}
-                        if status[k]["stale"].flag {Text("探针或上报已过期").foregroundStyle(.orange)}
-                        ForEach(Array(status[k]["checks"].array.enumerated()),id:\.offset){_,check in
-                            VStack(alignment:.leading,spacing:4) {
-                                LabeledContent(check["label"].text,value:check["ok"].isNull ? "未知" : check["ok"].flag ? "正常" : "异常")
-                                Text(check["detail"].text).font(.caption).foregroundStyle(.secondary)
-                            }
+struct AdminStatusView: View {
+    @EnvironmentObject private var store: ClipStore
+    @State private var status: JSONValue = .null
+    @State private var failure: String?
+
+    var body: some View {
+        let c5 = status["c5"]
+        List {
+            if let failure { NativeFailure(message: failure) }
+            Section("值守") {
+                LabeledContent("整体状态", value: status["overall"]["text"].text)
+                DisclosureGroup("C5") {
+                    if !c5["error"].text.isEmpty { Text(c5["error"].text).foregroundStyle(.red) }
+                    if c5["stale"].flag { Text("探针已过期").foregroundStyle(.orange) }
+                    ForEach(Array(c5["checks"].array.enumerated()), id: \.offset) { _, check in
+                        VStack(alignment: .leading, spacing: 4) {
+                            LabeledContent(check["label"].text, value: check["ok"].isNull ? "未知" : check["ok"].flag ? "正常" : "异常")
+                            Text(check["detail"].text).font(.caption).foregroundStyle(.secondary)
                         }
-                        LabeledContent("本周告警",value:status[k]["weekly_alerts"].text)
                     }
+                    LabeledContent("本周告警", value: c5["weekly_alerts"].text)
                 }
-                LabeledContent("最近备份",value:status["backup"]["file"].text)
-                if !status["backup"]["error"].text.isEmpty {Text(status["backup"]["error"].text).foregroundStyle(.red)}
+                LabeledContent("最近备份", value: status["backup"]["file"].text)
+                if !status["backup"]["error"].text.isEmpty {
+                    Text(status["backup"]["error"].text).foregroundStyle(.red)
+                }
             }
-            Section("红米出口代理"){
-                LabeledContent("服务端设置",value:proxy["on"].flag ? "已开启" : "已关闭")
-                LabeledContent("设备实际状态",value:!proxy["redmi"]["error"].text.isEmpty ? proxy["redmi"]["error"].text : proxy["redmi"]["stale"].flag ? "上报已过期" : proxy["redmi"]["running"].flag ? "运行中" : "未运行")
-                if !proxy["until"].isNull {Text("设置截至 "+Date(timeIntervalSince1970:proxy["until"].double).formatted()).font(.caption)}
-                ForEach([1,2,4],id:\.self){h in Button("开启 \(h) 小时"){hours=h}}
-                Button("立即关闭",role:.destructive){hours=0}
-                Text("变更等待设备下一次上报生效；设备失联时，不把服务端设置当作实际运行成功。").font(.caption).foregroundStyle(.secondary)
-            }.disabled(busy)
-        }.navigationTitle("值守与代理").task{await load()}.refreshable{await load()}
-            .confirmationDialog(hours == 0 ? "立即关闭代理？" : "开启代理 \(hours ?? 0) 小时？",isPresented:Binding(get:{hours != nil},set:{if !$0{hours=nil}}),titleVisibility:.visible){if let h=hours{Button("确认变更",role:.destructive){Task{await change(h)}}}}
+        }
+        .navigationTitle("值守")
+        .task { await load() }
+        .refreshable { await load() }
     }
-    private func load()async{guard let api=store.api else{return};do{async let a=api.document("/api/admin/status");async let b=api.document("/api/admin/proxy");let d=try await(a,b);status=d.0;proxy=d.1}catch{failure=error.localizedDescription}}
-    private func change(_ h:Int)async{guard !busy,let api=store.api else{return};busy=true;defer{busy=false};do{proxy=try await api.document("/api/admin/proxy",method:"POST",payload:.object(["hours":.integer(h)]))}catch{failure=error.localizedDescription}}
+
+    private func load() async {
+        guard let api = store.api else { return }
+        do {
+            status = try await api.document("/api/admin/status")
+            failure = nil
+        } catch {
+            failure = error.localizedDescription
+        }
+    }
 }
 
 struct RegisterView:View{

@@ -146,7 +146,7 @@ struct ArticleListScreen: View {
                 Menu {
                     appActions()
                     if !isStarredScope {
-                        Picker("显示", selection: $store.settings.listView) {
+                        Picker("显示", selection: $store.activeListView) {
                             ForEach(UnreadFilter.allCases) { filter in
                                 Text(filter.label).tag(filter)
                             }
@@ -250,54 +250,25 @@ struct ArticleListScreen: View {
                     .listRowSeparator(.hidden)
                     .listRowBackground(Theme.background)
             } else {
-                // Keep ForEach directly in List so every article remains its
-                // own reusable cell. Equatable wraps only the single row body.
-                ForEach(store.listSnapshot.groups) { group in
-                    if store.settings.listStyle == .card {
-                    Text(group.title)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Theme.text3)
-                        .padding(.horizontal, 20)
-                        .padding(.top, 18)
-                        .padding(.bottom, 6)
-                        .listRowInsets(EdgeInsets())
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .accessibilityIdentifier("article-day-header-\(group.id)")
-                    }
-                    ForEach(group.entries) { entry in
-                        Button {
-                            searchFocused = false
-                            _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                            store.open(entry)
-                        } label: {
-                            EntryRow(entry: entry, settings: store.settings).equatable()
+                // The article's cell identity must not depend on the date header
+                // or its first article, which can change when hiding read rows.
+                ForEach(store.listSnapshot.rows) { row in
+                    switch row {
+                    case .day(let day):
+                        if store.settings.listStyle == .card {
+                            Text(day.title)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Theme.text3)
+                                .padding(.horizontal, 20)
+                                .padding(.top, 18)
+                                .padding(.bottom, 6)
+                                .listRowInsets(EdgeInsets())
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                                .accessibilityIdentifier("article-day-header-day-\(day.firstEntryID)")
                         }
-                        .buttonStyle(RowButtonStyle())
-                        .accessibilityIdentifier("entry-\(entry.id)")
-                        .accessibilityValue(entry.isRead ? "已读" : "未读")
-                        .background {
-                            if store.settings.autoReadOnScroll { ListReadRowAnchor(id: entry.id, observer: headerScroll) }
-                        }
-                        .listRowInsets(EdgeInsets())
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button { store.toggleStar(entry) } label: {
-                                Label(entry.isStarred ? "取消星标" : "星标", systemImage: entry.isStarred ? "star.slash" : "star.fill")
-                            }
-                            .tint(Theme.star)
-                            .accessibilityIdentifier("entry-star-\(entry.id)")
-                            Button { store.toggleRead(entry) } label: {
-                                Label(entry.isRead ? "标为未读" : "标为已读", systemImage: entry.isRead ? "envelope.badge" : "envelope.open")
-                            }
-                            .tint(Theme.accent)
-                            .accessibilityIdentifier("entry-read-\(entry.id)")
-                        }
-                        .contextMenu {
-                            Button { store.toggleStar(entry) } label: { Label(entry.isStarred ? "取消星标" : "添加星标", systemImage: "star") }
-                            Button { store.toggleRead(entry) } label: { Label(entry.isRead ? "标为未读" : "标为已读", systemImage: "checkmark.circle") }
-                        }
+                    case .article(let entry):
+                        articleRow(entry)
                     }
                 }
 
@@ -340,6 +311,41 @@ struct ArticleListScreen: View {
         .refreshable { await store.refreshCurrent() }
     }
 
+    private func articleRow(_ entry: Entry) -> some View {
+        Button {
+            searchFocused = false
+            _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            store.open(entry)
+        } label: {
+            EntryRow(entry: entry, settings: store.settings)
+        }
+        .buttonStyle(RowButtonStyle())
+        .accessibilityIdentifier("entry-\(entry.id)")
+        .accessibilityValue(entry.isRead ? "已读" : "未读")
+        .background {
+            if store.settings.autoReadOnScroll { ListReadRowAnchor(id: entry.id, observer: headerScroll) }
+        }
+        .listRowInsets(EdgeInsets())
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button { store.toggleStar(entry) } label: {
+                Label(entry.isStarred ? "取消星标" : "星标", systemImage: entry.isStarred ? "star.slash" : "star.fill")
+            }
+            .tint(Theme.star)
+            .accessibilityIdentifier("entry-star-\(entry.id)")
+            Button { store.toggleRead(entry) } label: {
+                Label(entry.isRead ? "标为未读" : "标为已读", systemImage: entry.isRead ? "envelope.badge" : "envelope.open")
+            }
+            .tint(Theme.accent)
+            .accessibilityIdentifier("entry-read-\(entry.id)")
+        }
+        .contextMenu {
+            Button { store.toggleStar(entry) } label: { Label(entry.isStarred ? "取消星标" : "添加星标", systemImage: "star") }
+            Button { store.toggleRead(entry) } label: { Label(entry.isRead ? "标为未读" : "标为已读", systemImage: "checkmark.circle") }
+        }
+    }
+
     private var bottomReadHint: some View {
         let unread = store.listSnapshot.unreadCount
         let text: String
@@ -363,7 +369,16 @@ struct ArticleListScreen: View {
 
     @ViewBuilder
     private var emptyView: some View {
-        if !store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if store.cloudOffline {
+            EmptyStateView(
+                icon: "wifi.exclamationmark",
+                title: "暂时无法同步",
+                message: "当前列表没有已缓存的文章。",
+                primary: EmptyAction(title: "重试") {
+                    Task { await store.refreshCurrent() }
+                }
+            )
+        } else if !store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             EmptyStateView(
                 icon: "magnifyingglass",
                 title: "没有找到",
@@ -398,7 +413,7 @@ struct ArticleListScreen: View {
                 title: "都读完了",
                 message: "当前没有未读文章，可以看看全部。",
                 primary: EmptyAction(title: "看全部") {
-                    store.settings.listView = .all
+                    store.activeListView = .all
                 },
                 secondary: EmptyAction(title: "刷新") {
                     Task { await store.refreshCurrent() }

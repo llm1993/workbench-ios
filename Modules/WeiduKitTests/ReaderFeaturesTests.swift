@@ -26,14 +26,30 @@ final class ReaderFeaturesTests: XCTestCase {
         items[1].isRead = true
         let snapshot = ArticleListSnapshot(entries: items, calendar: calendar)
         XCTAssertEqual(snapshot.ids, items.map(\.id))
-        XCTAssertEqual(snapshot.groups.count, 2)
-        XCTAssertEqual(snapshot.groups.flatMap(\.entries), items)
+        XCTAssertEqual(snapshot.rows.map(\.id), [.day(items[0].id), .article(items[0].id), .day(items[1].id), .article(items[1].id)])
         XCTAssertEqual(snapshot.unreadCount, 1)
         var undated = items[0]
         undated.id = "undated-last"; undated.publishedAt = nil; undated.fetchedAt = items[0].date
         let repeatedDay = ArticleListSnapshot(entries: items + [undated], calendar: calendar)
-        XCTAssertEqual(repeatedDay.groups.count, 3)
-        XCTAssertEqual(Set(repeatedDay.groups.map(\.id)).count, 3, "Undated rows ordered last may repeat a date without duplicating a group ID")
+        XCTAssertEqual(repeatedDay.rows.count, 6)
+        XCTAssertEqual(Set(repeatedDay.rows.map(\.id)).count, 6, "Undated rows ordered last may repeat a date without duplicating a row ID")
+    }
+
+    func testHidingFirstReadArticleChangesHeaderWithoutChangingUnreadCellIdentity() throws {
+        var items = seed(database())
+        items[0].publishedAt = Date(timeIntervalSince1970: 172800)
+        items[1].publishedAt = items[0].publishedAt
+        items[0].isRead = true
+        let before = ArticleListSnapshot(entries: items)
+        let after = ArticleListSnapshot(entries: items.filter { !$0.isRead })
+        XCTAssertEqual(before.rows.map(\.id), [.day(items[0].id), .article(items[0].id), .article(items[1].id)])
+        XCTAssertEqual(after.rows.map(\.id), [.day(items[1].id), .article(items[1].id)])
+        XCTAssertEqual(before.rows.last, after.rows.last)
+
+        items[1].isRead = true
+        let updatedRow = try XCTUnwrap(ArticleListSnapshot(entries: items).rows.last)
+        XCTAssertEqual(updatedRow.id, after.rows.last?.id)
+        XCTAssertNotEqual(updatedRow, after.rows.last, "Changing read state updates the row data without changing its cell identity")
     }
 
     func testReusableDateFormatsHandleBothISOFormsAndDifferentOutputFormats() throws {

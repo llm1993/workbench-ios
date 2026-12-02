@@ -6,6 +6,8 @@ import Combine
 @MainActor private final class PagingServer {
     var paths: [String] = []
     var failNextPage = false
+    var failReadWrites = false
+    var overviewError: URLError?
     var prefs: CloudValue = .object(["auto_read_on_scroll": .bool(true)])
     var rows: [CloudValue] = (1...100).map { number in
         .object(["id": .number(Double(number)), "feed_id": .number(1), "title": .string("Article \(number)"),
@@ -17,6 +19,7 @@ import Combine
         paths.append(path)
         let value: CloudValue
         if path == "/api/weidu/overview" {
+            if let overviewError { throw overviewError }
             value = .object(["feeds": .array([.object(["id": .number(1), "url": .string("https://fixture.invalid/rss"), "title": .string("Fixture"), "unread": .number(Double(rows.filter { !$0["is_read"].flag }.count))])]),
                              "counts": .object(["unread": .number(Double(rows.filter { !$0["is_read"].flag }.count)), "starred": .number(Double(rows.count))]), "prefs": prefs])
         } else if path.hasPrefix("/api/weidu/entries?") {
@@ -28,6 +31,7 @@ import Combine
             let matching = rows.filter { view == "unread" ? !$0["is_read"].flag : view == "starred" ? $0["is_starred"].flag : true }
             value = .object(["items": .array(Array(matching.dropFirst(offset).prefix(limit))), "has_more": .bool(offset + limit < matching.count)])
         } else if path == "/api/weidu/entries/state" {
+            if failReadWrites { throw URLError(.networkConnectionLost) }
             let payload = try JSONDecoder().decode(CloudValue.self, from: XCTUnwrap(body))
             let ids = Set(payload["ids"].array.map(\.int))
             for index in rows.indices where ids.contains(rows[index]["id"].int) { rows[index]["is_read"] = payload["read"] }
@@ -109,6 +113,7 @@ final class CloudPagingTests: XCTestCase {
         store.loadMore()
         try await waitUntil { store.listPageError != nil && !store.isLoadingMore }
         XCTAssertEqual(store.entries, before)
+        XCTAssertNil(store.banner)
         let requestCount = server.paths.count
         store.loadMore()
         XCTAssertEqual(server.paths.count, requestCount)
@@ -116,6 +121,92 @@ final class CloudPagingTests: XCTestCase {
         try await waitUntil { store.entries.count == 80 && !store.isLoadingMore }
         XCTAssertNil(store.listPageError)
         XCTAssertEqual(Array(store.entries.prefix(40)), before)
+    }
+
+    @MainActor func testForegroundFailureKeepsRowsQuietAndManualRetryClearsOfflineStatus() async throws {
+        let server = PagingServer(), (store, folder) = try make(server)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        await store.refreshCloud(fetch: false)
+        let before = store.entries
+        XCTAssertFalse(before.isEmpty)
+
+        server.overviewError = URLError(.cancelled)
+        await store.refreshCloud(fetch: false, preservingList: true)
+        XCTAssertFalse(store.cloudOffline)
+        XCTAssertNil(store.banner)
+
+        server.overviewError = URLError(.notConnectedToInternet)
+        await store.refreshCloud(fetch: false, preservingList: true)
+        await store.refreshCloud(fetch: false, preservingList: true)
+        XCTAssertTrue(store.cloudOffline)
+        XCTAssertEqual(store.scopeSubtitle, "正在显示本机缓存")
+        XCTAssertEqual(store.entries, before)
+        XCTAssertNil(store.banner)
+
+        server.overviewError = nil
+        await store.refreshCurrent()
+        try await waitUntil { !store.cloudOffline && !store.isRefreshing }
+        XCTAssertEqual(store.entries, before)
+        XCTAssertNil(store.banner)
+    }
+
+    @MainActor func testDoubleTapFromAllFiltersUnreadAcrossPagesWithoutChangingDefault() async throws {
+        let server = PagingServer()
+        server.prefs["list_view"] = .string("all")
+        for index in 44..<60 { server.rows[index]["is_read"] = .bool(true) }
+        let (store, folder) = try make(server)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        await store.refreshCloud(fetch: false)
+        try await waitUntil { store.entries.count == 40 && !store.isLoadingMore }
+        XCTAssertEqual(store.activeListView, .all)
+        XCTAssertTrue(store.entries.allSatisfy { !$0.isRead }, "Initially all read articles are beyond the first page")
+
+        let requestCount = server.paths.count
+        store.handleTabDoubleTap(.articles)
+        try await waitUntil { !store.isLoadingMore && server.paths.count > requestCount }
+        XCTAssertEqual(store.settings.listView, .all)
+        XCTAssertEqual(store.activeListView, .unread)
+        store.loadMore()
+        try await waitUntil { store.entries.count == 80 && !store.isLoadingMore }
+        XCTAssertEqual(store.entries.compactMap { Int($0.id) }, Array(1...44) + Array(61...96))
+        XCTAssertTrue(store.entries.allSatisfy { !$0.isRead })
+        let pages = server.paths.dropFirst(requestCount).filter { $0.hasPrefix("/api/weidu/entries?") }
+        XCTAssertEqual(pages, ["/api/weidu/entries?view=unread&limit=40&offset=0",
+                               "/api/weidu/entries?view=unread&limit=40&offset=40"])
+
+        let requestCountBeforeRestoring = server.paths.count
+        store.activeListView = .all
+        try await waitUntil { !store.isLoadingMore && server.paths.count > requestCountBeforeRestoring }
+        store.loadMore()
+        try await waitUntil { store.entries.count == 80 && !store.isLoadingMore }
+        XCTAssertEqual(store.entries.filter(\.isRead).compactMap { Int($0.id) }, Array(45...60))
+    }
+
+    @MainActor func testUnreadPagesDoNotReinsertLocallyReadArticlesAwaitingSync() async throws {
+        let server = PagingServer()
+        server.prefs["list_view"] = .string("all")
+        server.failReadWrites = true
+        let (store, folder) = try make(server)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        await store.refreshCloud(fetch: false)
+        try await waitUntil { store.entries.count == 40 && !store.isLoadingMore }
+        store.loadMore()
+        try await waitUntil { store.entries.count == 80 && !store.isLoadingMore }
+        store.markScrolledEntriesRead([Database.cloudID(4), Database.cloudID(55)])
+        XCTAssertEqual(store.pendingCloudWrites, 2)
+
+        let requestCount = server.paths.count
+        store.handleTabDoubleTap(.articles)
+        try await waitUntil { !store.isLoadingMore && server.paths.dropFirst(requestCount).contains { $0.hasPrefix("/api/weidu/entries?view=unread") } }
+        XCTAssertEqual(store.entries.compactMap { Int($0.id) }, Array(1...40).filter { $0 != 4 })
+        store.loadMore()
+        try await waitUntil { store.entries.count == 78 && !store.isLoadingMore }
+        XCTAssertEqual(store.entries.compactMap { Int($0.id) }, Array(1...80).filter { $0 != 4 && $0 != 55 })
+        store.loadMore()
+        try await waitUntil { !store.hasMore && !store.isLoadingMore }
+        XCTAssertEqual(store.entries.compactMap { Int($0.id) }, Array(1...100).filter { $0 != 4 && $0 != 55 },
+                       "Dropping locally read rows must not change the server offset or skip unread articles")
+        XCTAssertEqual(store.pendingCloudWrites, 2)
     }
 
     @MainActor func testDoubleTapHidesReadRowsAndReturnsToTopWithoutResettingPagination() async throws {

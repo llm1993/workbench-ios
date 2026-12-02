@@ -26,7 +26,7 @@ final class Store: ObservableObject {
     private var preservingListDuringSync = false
     private var cloudFlushing = false
     private var cloudApplyingPrefs = false
-    private var cloudOffline = false
+    @Published private(set) var cloudOffline = false
     private var cloudCountsTrusted = false
     private var cloudFeedUnread: [String: Int] = [:]
     private var cloudFeedTotals: [String: Int] = [:]
@@ -58,6 +58,7 @@ final class Store: ObservableObject {
     @Published private(set) var readerPreviousPage: ReaderPage?
     @Published var readerLoadingFulltext = false
     @Published private(set) var readerLoadingBody = false
+    @Published private(set) var readerBodyUnavailable = false
     @Published private(set) var readerShowsFulltext = true
     @Published private(set) var articleCacheUsage = CacheUsage.zero
     @Published private(set) var imageCacheUsage = CacheUsage.zero
@@ -66,7 +67,12 @@ final class Store: ObservableObject {
     @Published var selectedTab: AppTab = .articles
     @Published private(set) var listTabBarVisible = true
 
-    @Published var listScope: ListScope = .articles
+    @Published private var unreadOnlyAfterHidingRead = false
+    @Published var listScope: ListScope = .articles {
+        didSet {
+            if oldValue != listScope, unreadOnlyAfterHidingRead { unreadOnlyAfterHidingRead = false }
+        }
+    }
     @Published var settings: AppSettings {
         didSet {
             if let workspace {
@@ -82,6 +88,7 @@ final class Store: ObservableObject {
                 prepareReaderNeighbors()
             }
             if !cloudApplyingPrefs, oldValue.listView != settings.listView {
+                unreadOnlyAfterHidingRead = false
                 reloadList()
             }
             if oldValue.keepDays != settings.keepDays {
@@ -196,8 +203,20 @@ final class Store: ObservableObject {
 
     // MARK: - 列表
 
+    var activeListView: UnreadFilter {
+        get { unreadOnlyAfterHidingRead ? .unread : settings.listView }
+        set {
+            if newValue != settings.listView {
+                settings.listView = newValue
+            } else if unreadOnlyAfterHidingRead {
+                unreadOnlyAfterHidingRead = false
+                if newValue == .all { reloadList() }
+            }
+        }
+    }
+
     var listIsUnreadOnly: Bool {
-        settings.listView == .unread && listScope != .starred
+        activeListView == .unread && listScope != .starred
     }
 
     var scopeTitle: String {
@@ -209,8 +228,10 @@ final class Store: ObservableObject {
     }
 
     var scopeSubtitle: String {
-        if workspace != nil, cloudOffline || pendingCloudWrites > 0 {
-            return (cloudOffline ? "本机缓存" : "工作台同步") + " · \(pendingCloudWrites) 项修改待同步"
+        if let failure = cloudJournal?.loadFailure { return failure }
+        if cloudOffline || pendingCloudWrites > 0 {
+            let source = cloudOffline ? "正在显示本机缓存" : "工作台同步"
+            return pendingCloudWrites > 0 ? source + " · \(pendingCloudWrites) 项待同步" : source
         }
         switch listScope {
         case .articles:
@@ -265,7 +286,7 @@ final class Store: ObservableObject {
 
     func loadMore() {
         guard allowsListPagination, listPageError == nil else { return }
-        if workspace != nil && !cloudOffline {
+        if workspace != nil && (!cloudOffline || cloudPagination.hasLoadedPage) {
             guard cloudPagination.hasLoadedPage, hasMore, !isLoadingMore, cloudListTask == nil else { return }
             // Reserve the request before yielding to the new Task. A recycled
             // loading row can appear more than once in the same run-loop turn.
@@ -275,7 +296,7 @@ final class Store: ObservableObject {
         }
         guard hasMore, !isLoadingMore, let cursor else { return }
         isLoadingMore = true
-        let page = database.entries(scope: listScope, unreadOnly: listIsUnreadOnly, search: searchText, cursor: cursor, limit: pageSize, retainedReadIDs: retainedReadIDs, feedIDs: workspace?.navigation.selectedFeeds ?? [])
+        let page = database.entries(scope: listScope, unreadOnly: listIsUnreadOnly, search: searchText, cursor: cursor, limit: pageSize, feedIDs: workspace?.navigation.selectedFeeds ?? [])
         let existing = Set(entries.map(\.id))
         entries.append(contentsOf: page.filter { !existing.contains($0.id) && !hiddenReadIDs.contains($0.id) })
         hasMore = page.count >= pageSize
@@ -287,7 +308,7 @@ final class Store: ObservableObject {
 
     func retryLoadMore() {
         listPageError = nil
-        if workspace != nil { cloudOffline = false; hasMore = true }
+        if workspace != nil { hasMore = true }
         loadMore()
     }
 
@@ -341,8 +362,8 @@ final class Store: ObservableObject {
     /// 只有 forceFetch 会让服务端串行重抓订阅源，且不受连拉节流限制。
     func refreshCurrent(forceFetch: Bool = false) async {
         guard cloudSyncTask == nil else { return }
-        guard ReaderSyncPolicy.allowsSync(last: lastCloudOverviewAt, now: Date(),
-                                         force: forceFetch) else { return }
+        guard cloudOffline || ReaderSyncPolicy.allowsSync(last: lastCloudOverviewAt, now: Date(),
+                                                         force: forceFetch) else { return }
         cloudSyncTask = Task { [weak self] in
             defer { self?.cloudSyncTask = nil }
             guard let self else { return }
@@ -351,16 +372,16 @@ final class Store: ObservableObject {
                 return
             }
             if forceFetch {
-                if case .feed(let id) = self.listScope { await self.refreshCloud(fetch: true, feedID: id) }
-                else { await self.refreshCloud(fetch: true) }
+                if case .feed(let id) = self.listScope { await self.refreshCloud(fetch: true, feedID: id, reportFailure: true) }
+                else { await self.refreshCloud(fetch: true, reportFailure: true) }
             } else {
-                await self.refreshCloud(fetch: false)
+                await self.refreshCloud(fetch: false, reportFailure: true)
             }
         }
     }
 
     func refreshAll(manual: Bool = true) async {
-        if workspace != nil { await refreshCloud(fetch: manual); return }
+        if workspace != nil { await refreshCloud(fetch: manual, reportFailure: manual); return }
         guard !isRefreshing else { return }
         guard !feeds.isEmpty else {
             if manual { showBanner("先添加一个订阅", isError: false) }
@@ -376,11 +397,12 @@ final class Store: ObservableObject {
             reloadList()
         }
 
+        guard manual else { return }
         if !result.failures.isEmpty {
-            showBanner(result.failures.count == 1 ? result.failures[0] : "\(result.failures.count) 个订阅更新失败", isError: true)
+            showBanner("\(result.failures.count) 个订阅更新失败，可在订阅页查看。", isError: true)
         } else if result.added > 0 {
             showBanner("收到 \(result.added) 篇新文章", isError: false)
-        } else if manual {
+        } else {
             showBanner("已经是最新了", isError: false)
         }
     }
@@ -588,6 +610,7 @@ final class Store: ObservableObject {
         readerSession = UUID()
         autoFulltextTask?.cancel()
         readerLoadingFulltext = fulltextRequests[detail.id] != nil
+        readerBodyUnavailable = false
         let needsCloudBody = workspace != nil && Int(detail.id) != nil && !detail.hasCachedCloudBody
         readerLoadingBody = needsCloudBody
         readerShowsFulltext = true
@@ -626,6 +649,7 @@ final class Store: ObservableObject {
         autoFulltextTask?.cancel()
         readerLoadingFulltext = false
         readerLoadingBody = false
+        readerBodyUnavailable = false
         readerPreparation?.cancel()
         readerNextPage = nil
         readerPreviousPage = nil
@@ -637,16 +661,30 @@ final class Store: ObservableObject {
 
     func clearReadFromList() {
         let hidden = Set(entries.filter(\.isRead).map(\.id))
+        if listIsUnreadOnly {
+            // Discard the whole retention set, not just the read rows in the loaded page.
+            retainedReadIDs.removeAll()
+        } else {
+            retainedReadIDs.subtract(hidden)
+            hiddenReadIDs.formUnion(hidden)
+        }
         guard !hidden.isEmpty else { return }
-        hiddenReadIDs.formUnion(hidden)
-        retainedReadIDs.subtract(hidden)
         entries.removeAll { hidden.contains($0.id) }
-        // This is only a view operation: keep the cursor, saved reading state,
-        // current filters and unopened articles. No network reset is needed.
+        // Keep its cursor and in-flight page when the query hasn't changed.
     }
 
     func handleTabDoubleTap(_ tab: AppTab) {
-        if tab == .articles || tab == .starred { clearReadFromList() }
+        if tab == .articles, listScope != .starred {
+            let needsUnreadQuery = !listIsUnreadOnly
+            if needsUnreadQuery {
+                // Don't change the shared default or reuse the all-articles offset.
+                unreadOnlyAfterHidingRead = true
+            }
+            clearReadFromList()
+            if needsUnreadQuery { reloadList() }
+        } else if tab == .starred {
+            clearReadFromList()
+        }
         scrollToTop.send(tab)
     }
 
@@ -891,7 +929,7 @@ final class Store: ObservableObject {
             if !automatic { showBanner("正文已缓存在本机，直接阅读", isError: false) }
             return
         }
-        if workspace != nil { await cloudFulltext(); return }
+        if workspace != nil { await cloudFulltext(automatic: automatic); return }
         let request: (id: UUID, task: Task<String, Error>)
         if let existing = fulltextRequests[current.id] { request = existing }
         else {
@@ -915,9 +953,9 @@ final class Store: ObservableObject {
             prepareReaderNeighbors()
             if !automatic { showBanner("正文已抓到并缓存在本机", isError: false) }
         } catch {
-            guard readerSession == session, cacheGeneration == generation, !request.task.isCancelled else { return }
-            let message = (error as? WeiduError)?.errorDescription ?? error.localizedDescription
-            showBanner((automatic ? "自动抓取失败，已保留现有内容；可手动重试或打开原文：" : "抓正文失败：") + message, isError: true)
+            guard !automatic, readerSession == session, cacheGeneration == generation,
+                  !request.task.isCancelled, !isCancelled(error) else { return }
+            showBanner("抓正文失败，请稍后重试或打开原文。", isError: true)
         }
     }
 
@@ -938,6 +976,7 @@ final class Store: ObservableObject {
                 fulltextRequests.removeAll()
                 readerLoadingFulltext = false
                 readerLoadingBody = false
+                readerBodyUnavailable = false
                 try database.clearFulltextCache()
                 readerPreparation?.cancel()
                 readerNextPage = nil
@@ -981,6 +1020,7 @@ final class Store: ObservableObject {
     // MARK: - 提示
 
     func showBanner(_ text: String, isError: Bool) {
+        if isError, banner?.isError == true, banner?.text == text { return }
         let value = Banner(text: text, isError: isError)
         banner = value
         bannerTask?.cancel()
@@ -996,6 +1036,14 @@ final class Store: ObservableObject {
     func dismissBanner() {
         bannerTask?.cancel()
         banner = nil
+    }
+
+    private func isCancelled(_ error: Error) -> Bool {
+        Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+
+    private func setCloudOffline(_ offline: Bool) {
+        if cloudOffline != offline { cloudOffline = offline }
     }
 }
 
@@ -1048,7 +1096,12 @@ extension Store {
         cloudPagination.record(rows, requestRevision: stateVersion)
         let metadata = Dictionary(uniqueKeysWithValues: database.listEntries(ids: ids).map { ($0.id, $0) })
         var seen = append ? Set(entries.map(\.id)) : Set<String>()
-        let next = ids.filter { seen.insert($0).inserted && !hiddenReadIDs.contains($0) }.compactMap { metadata[$0] }
+        let next = ids.compactMap { metadata[$0] }.filter { entry in
+            guard seen.insert(entry.id).inserted, !hiddenReadIDs.contains(entry.id) else { return false }
+            // An unread server row can be read locally (e.g. an offline state
+            // write). Check the merged state, but still count the raw page above.
+            return !listIsUnreadOnly || !entry.isRead || (!append && retainedReadIDs.contains(entry.id))
+        }
         // Preserve existing row order and IDs. Appending cannot move the
         // viewport, including when new server articles overlap this page.
         let updated = append ? entries + next : next
@@ -1077,13 +1130,11 @@ extension Store {
             try await applyCloudRows(result["items"].array, append: append,
                                      more: result["has_more"].flag,
                                      revision: revision, stateVersion: stateVersion)
-            cloudOffline = false; listPageError = nil
-        } catch is CancellationError { }
-        catch {
-            guard cloudListRevision == revision else { return }
-            cloudOffline = true
-            if append { listPageError = error.localizedDescription }
-            else { showBanner("云端暂不可用，正在显示本机缓存：" + error.localizedDescription, isError: true) }
+            setCloudOffline(false); listPageError = nil
+        } catch {
+            guard !isCancelled(error), cloudListRevision == revision else { return }
+            setCloudOffline(true)
+            if append { listPageError = "加载未完成，点此重试" }
         }
     }
 
@@ -1097,15 +1148,14 @@ extension Store {
             try await applyCloudRows(page["items"].array, append: false,
                                      more: page["has_more"].flag,
                                      revision: revision, stateVersion: stateVersion)
-            cloudOffline = false; listPageError = nil
-        } catch is CancellationError { }
-        catch {
-            cloudOffline = true
-            showBanner("云端暂不可用，正在显示本机缓存：" + error.localizedDescription, isError: true)
+            setCloudOffline(false); listPageError = nil
+        } catch {
+            guard !isCancelled(error), cloudListRevision == revision else { return }
+            setCloudOffline(true)
         }
     }
 
-    func refreshCloud(fetch: Bool, feedID: String? = nil, preservingList: Bool = false) async {
+    func refreshCloud(fetch: Bool, feedID: String? = nil, preservingList: Bool = false, reportFailure: Bool = false) async {
         guard let workspace, !isRefreshing else { return }
         // A lightweight sync must not freeze pagination: rows are already on
         // screen and only overview/first page are in flight.
@@ -1128,12 +1178,12 @@ extension Store {
                     let response = try await workspace.request(path, method: "POST")
                     let error = response["result"]["error"].text
                     failed = !error.isEmpty
-                    resultMessage = failed ? "更新失败：" + error : kind == "watch" ? "已检查当前网页监测" : "当前订阅新增 \(response["result"]["added"].int) 篇文章"
+                    resultMessage = failed ? "当前订阅更新失败，请稍后重试。" : kind == "watch" ? "已检查当前网页监测" : "当前订阅新增 \(response["result"]["added"].int) 篇文章"
                 }
             } else if fetch {
                 let response = try await workspace.request("/api/weidu/refresh", method: "POST")
                 failed = response["failed"].int > 0
-                resultMessage = "新增 \(response["added"].int) 篇文章" + (failed ? "，\(response["failed"].int) 个源失败：" + response["failures"].array.map(\.text).joined(separator: "；") : "")
+                resultMessage = "新增 \(response["added"].int) 篇文章" + (failed ? "，\(response["failed"].int) 个订阅更新失败" : "")
             }
             // Both requests are in flight together. Start the list only after a
             // forced fetch, so overview and the page see the same DB state. The
@@ -1169,7 +1219,7 @@ extension Store {
             }
             let keepList = preservingList && cloudPagination.hasLoadedPage && !scopeRemoved
             if version == cloudStateVersion, !keepList { applyCloudPreferences(result["prefs"]) }
-            reloadFeeds(); lastRefreshAt = Date(); cloudOffline = false
+            reloadFeeds(); lastRefreshAt = Date(); setCloudOffline(false)
             lastCloudOverviewAt = Date()
             // A remote preference, a removed feed or a filtered selection can
             // change the query. Discard the parallel page in that case.
@@ -1185,12 +1235,13 @@ extension Store {
             }
             pendingCloudWrites = cloudJournal?.operations.count ?? 0
             if let resultMessage { showBanner(resultMessage, isError: failed) }
-        } catch is CancellationError {
-            listRequest?.cancel()
         } catch {
             listRequest?.cancel()
-            if !preservingList || !cloudPagination.hasLoadedPage { cloudOffline = true }
-            showBanner("同步未完成，已保留本机内容：" + error.localizedDescription, isError: true)
+            guard !isCancelled(error) else { return }
+            setCloudOffline(true)
+            if reportFailure && (!entries.isEmpty || fetch) {
+                showBanner("刷新未完成，请稍后重试。", isError: true)
+            }
         }
     }
 
@@ -1253,8 +1304,7 @@ extension Store {
     }
 
     private func flushCloudJournal() async {
-        guard let workspace, let cloudJournal, !cloudFlushing else { return }
-        if let failure = cloudJournal.loadFailure { showBanner(failure, isError: true); return }
+        guard let workspace, let cloudJournal, cloudJournal.loadFailure == nil, !cloudFlushing else { return }
         cloudFlushing = true; defer { cloudFlushing = false; pendingCloudWrites = cloudJournal.operations.count }
         do {
             while !cloudJournal.operations.isEmpty {
@@ -1280,7 +1330,9 @@ extension Store {
                     if op.id.hasPrefix("entry:") { cloudPagination.acknowledge(id: String(op.id.dropFirst(6)), body: op.body, revision: cloudStateVersion, deleted: deleted) }
                 }
             }
-        } catch { showBanner("离线修改已保留，稍后继续同步：" + error.localizedDescription, isError: true) }
+        } catch {
+            // The persisted queue and pending count remain visible until the next successful sync.
+        }
     }
 
     private func cloudPreferenceValues(_ value: AppSettings) -> [String: CloudValue] {
@@ -1326,6 +1378,7 @@ extension Store {
     func refreshReaderBody() async {
         guard workspace != nil, let id = readerEntry?.id, Int(id) != nil,
               !readerLoadingBody, !readerLoadingFulltext, !isClearingCaches else { return }
+        readerBodyUnavailable = false
         readerLoadingBody = true
         await loadCloudBody(id: id, session: readerSession)
     }
@@ -1348,16 +1401,15 @@ extension Store {
             guard cloudBodyRequests[id] == request, generation == cacheGeneration, contentVersion == cloudContentVersion else { return }
             _ = try database.mergeCloudEntry(result["entry"], pending: cloudJournal?.state(id), preserveState: stateVersion != cloudStateVersion)
             applyCloudReaderBody(id: id, session: session)
-        } catch is CancellationError { }
-        catch let error as URLError where error.code == .cancelled { }
-        catch {
-            if cloudBodyRequests[id] == request, readerSession == session, generation == cacheGeneration, contentVersion == cloudContentVersion {
-                showBanner("正文同步未完成，保留已缓存内容：" + error.localizedDescription, isError: true)
+        } catch {
+            if !isCancelled(error), cloudBodyRequests[id] == request, readerSession == session,
+               generation == cacheGeneration, contentVersion == cloudContentVersion {
+                readerBodyUnavailable = true
             }
         }
     }
 
-    private func cloudFulltext() async {
+    private func cloudFulltext(automatic: Bool) async {
         guard let workspace, let current = readerEntry, let id = Int(current.id), !readerLoadingFulltext else { return }
         cloudContentVersion += 1
         // The older body GET is superseded by this full-text request, including its loading indicator.
@@ -1371,11 +1423,16 @@ extension Store {
             guard generation == cacheGeneration else { return }
             _ = try database.mergeCloudEntry(result["entry"], pending: cloudJournal?.state(current.id), preserveState: stateVersion != cloudStateVersion)
             applyCloudReaderBody(id: current.id, session: session, preferFulltext: true)
-        } catch { if readerSession == session { showBanner("抓正文失败：" + error.localizedDescription, isError: true) } }
+        } catch {
+            if !automatic, readerSession == session, generation == cacheGeneration, !isCancelled(error) {
+                showBanner("抓正文失败，请稍后重试或打开原文。", isError: true)
+            }
+        }
     }
 
     private func applyCloudReaderBody(id: String, session: UUID, preferFulltext: Bool = false) {
         if readerSession == session, let entry = database.entry(id: id) {
+            readerBodyUnavailable = false
             readerEntry = entry
             if preferFulltext { readerShowsFulltext = true }
             readerHTML = ReaderHTML.document(entry: entry, settings: settings, showFulltext: readerShowsFulltext)

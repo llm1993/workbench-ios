@@ -20,6 +20,7 @@ enum ReaderLoadingStage: Equatable {
 
 struct ReaderView: View {
     @EnvironmentObject private var store: Store
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var headerVisible = true
     @State private var pullActive = false
@@ -69,6 +70,7 @@ struct ReaderView: View {
                 html: store.readerHTML,
                 contentID: entry.id,
                 baseURL: URL(string: entry.url),
+                scenePhase: scenePhase,
                 nextPage: store.readerNextPage,
                 previousPage: store.readerPreviousPage,
                 turnRequest: turnRequest,
@@ -202,6 +204,12 @@ struct ReaderView: View {
         .onChange(of: store.readerEntry?.id) { _, _ in
             headerVisible = true
             renderingArticleID = nil; renderFailure = nil
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .background else { return }
+            originalDrag = 0
+            originalReady = false
+            if !isDismissing { backOffset = 0 }
         }
         .onDisappear { renderingArticleID = nil; renderFailure = nil; displayedLoadingStage = nil }
     }
@@ -401,7 +409,9 @@ struct ReaderView: View {
     }
 
     private var loadingOverlay: some View {
-        VStack {
+        let showStatus = displayedLoadingStage != nil || renderFailure != nil || store.readerBodyUnavailable
+        let canRetry = displayedLoadingStage == nil && (renderFailure != nil || store.readerBodyUnavailable)
+        return VStack {
             HStack(spacing: 8) {
                 if let stage = displayedLoadingStage {
                     ProgressView().controlSize(.small).tint(Theme.text2)
@@ -415,6 +425,11 @@ struct ReaderView: View {
                         retryRequest = UUID()
                     }.foregroundStyle(Theme.accent).frame(minWidth: 44, minHeight: 44)
                         .accessibilityIdentifier("reader-render-retry")
+                } else if store.readerBodyUnavailable {
+                    Text("正文暂未同步")
+                    Button("重试") { Task { await store.refreshReaderBody() } }
+                        .foregroundStyle(Theme.accent).frame(minWidth: 44, minHeight: 44)
+                        .accessibilityIdentifier("reader-body-retry")
                 }
             }
             .font(.system(size: 12.5)).foregroundStyle(Theme.text2)
@@ -422,13 +437,13 @@ struct ReaderView: View {
             .background(.ultraThinMaterial)
             .clipShape(Capsule())
             .overlay(Capsule().stroke(Theme.line, lineWidth: 0.5))
-            .opacity(displayedLoadingStage != nil || renderFailure != nil ? 1 : 0)
-            .accessibilityHidden(displayedLoadingStage == nil && renderFailure == nil)
+            .opacity(showStatus ? 1 : 0)
+            .accessibilityHidden(!showStatus)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: displayedLoadingStage)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: renderFailure)
         }
         .padding(.top, headerVisible ? 64 : 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .allowsHitTesting(displayedLoadingStage == nil && renderFailure != nil)
+        .allowsHitTesting(canRetry)
     }
 }

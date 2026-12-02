@@ -28,7 +28,7 @@ struct SettingsView: View {
                     }
 
                     SettingsCard(title: "文章列表", icon: "list.bullet",
-                                 caption: "读过的文章会留在原位。双击文章页签返回顶部并隐藏已读；其他页签双击返回顶部。更多菜单也可隐藏已读。") {
+                                 caption: "读过的文章会暂留原位。双击底部「未读」返回顶部并只看未读，不更改默认显示。更多菜单也可隐藏已读。") {
                         EntryRow(entry: previewEntry, settings: store.settings, previewImage: true)
                         .padding(.vertical, 8)
                         .background(Theme.background, in: RoundedRectangle(cornerRadius: 12))
