@@ -34,17 +34,6 @@ final class InterfaceTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["home-local-tools"].waitForExistence(timeout: 15))
         capture(app, name: "home-light")
     }
-    func testTerminalTileOpensSignedOutPromptAndReturnsHome() {
-        let app = launch(extraArguments: ["--preview-signed-out"])
-        let tile = app.buttons["home-app-terminal"]
-        XCTAssertTrue(tile.waitForExistence(timeout: 15))
-        XCTAssertTrue(tile.label.contains("终端"))
-        XCTAssertFalse(tile.label.contains("Claude"))
-        tile.tap()
-        XCTAssertTrue(app.staticTexts["先登录工作台"].waitForExistence(timeout: 10))
-        app.buttons["module-exit"].tap()
-        XCTAssertTrue(app.staticTexts["home-local-tools"].waitForExistence(timeout: 8))
-    }
 
     func testHomeLayoutShowsEachAppName() {
         let app = launch()

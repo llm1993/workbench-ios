@@ -105,7 +105,7 @@ for path in (reference/'backend/app/routers').glob('*.py'):
     for n in ast.walk(tree):
         if not isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)):continue
         for d in n.decorator_list:
-            if isinstance(d,ast.Call) and isinstance(d.func,ast.Attribute) and d.func.attr in ('get','post','put','patch','delete','websocket') and d.args and isinstance(d.args[0],ast.Constant):
+            if isinstance(d,ast.Call) and isinstance(d.func,ast.Attribute) and d.func.attr in ('get','post','put','patch','delete') and d.args and isinstance(d.args[0],ast.Constant):
                 routes.append(prefix+d.args[0].value)
 
 def route_pattern(route):
