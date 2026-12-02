@@ -7,7 +7,11 @@ import XCTest
 final class ReaderWebRecoveryTests: XCTestCase {
     @MainActor
     func testTerminatedBackgroundReaderRedrawsCachedArticleAndRestoresScroll() async throws {
-        let article = "<h1>Cached article</h1>" + String(repeating: "<p>A line of article content.</p>", count: 200)
+        let paragraphs = String(repeating: "<p>A line of article content.</p>", count: 200)
+        let article = """
+        <!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+        <body><h1>Cached article</h1>\(paragraphs)</body></html>
+        """
         var loading = true
         var failure: String?
         func reader(_ phase: ScenePhase) -> ReaderWebView {
@@ -22,9 +26,11 @@ final class ReaderWebRecoveryTests: XCTestCase {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previousWindow = scene.keyWindow
         let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
         let controller = UIViewController()
         window.rootViewController = controller
         window.makeKeyAndVisible()
+        window.layoutIfNeeded()
         defer {
             coordinator.invalidate()
             window.isHidden = true
@@ -33,16 +39,14 @@ final class ReaderWebRecoveryTests: XCTestCase {
         let container = controller.view!
         coordinator.install(in: container)
         let original = try XCTUnwrap(container.subviews.compactMap { $0 as? WKWebView }.first)
-        try await waitFor { !loading && original.scrollView.contentSize.height > original.bounds.height }
+        try await waitFor { !loading && original.bounds.height > 0 && original.scrollView.contentSize.height > original.bounds.height }
         XCTAssertNil(failure)
         let scroll = original.scrollView
         let target = (scroll.contentSize.height - scroll.bounds.height) * 0.45
         scroll.setContentOffset(CGPoint(x: 0, y: target), animated: false)
-        // The KVO callback records progress on the next main-queue turn.
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
-        }
+        XCTAssertEqual(scroll.contentOffset.y, target, accuracy: 1, "The original article must be scrolled before backgrounding")
 
+        coordinator.update(reader(.inactive))
         coordinator.update(reader(.background))
         coordinator.webViewWebContentProcessDidTerminate(original)
         XCTAssertTrue(original.superview === container, "Recovery waits until the reader is active again")

@@ -188,6 +188,11 @@ struct ReaderWebView: UIViewRepresentable {
 
         func update(_ parent: ReaderWebView) {
             guard !invalidated else { return }
+            if self.parent.scenePhase == .active, parent.scenePhase != .active,
+               phase == .idle, !rendering.loading, rendering.failure == nil, !needsRecovery,
+               let scroll = webView?.scrollView, scroll.contentSize.height > 0 {
+                lastReadPosition = (loadedContentID, readingProgress(in: scroll))
+            }
             self.parent = parent
             if parent.scenePhase == .background {
                 wasBackgrounded = true
@@ -208,8 +213,7 @@ struct ReaderWebView: UIViewRepresentable {
                 // Full-text extraction and typography changes preserve reading position.
                 capturePreviousPage()
                 if loadedContentID == parent.contentID {
-                    let range = max(1, web.scrollView.contentSize.height - web.scrollView.bounds.height)
-                    restoredProgress = min(1, max(0, web.scrollView.contentOffset.y / range))
+                    restoredProgress = readingProgress(in: web.scrollView)
                 } else { restoredProgress = nil }
                 resetTurn()
                 loadedHTML = parent.html
@@ -572,25 +576,34 @@ struct ReaderWebView: UIViewRepresentable {
                 }
                 return
             }
-            guard webView === self.webView, navigation === activeNavigation else { return }
-            let revision = rendering.revision
+            guard let navigation, webView === self.webView, navigation === activeNavigation else { return }
+            settleNavigation(webView, navigation: navigation, revision: rendering.revision, until: .now() + 0.5)
+        }
+
+        private func settleNavigation(_ webView: WKWebView, navigation: WKNavigation, revision: UUID, until deadline: DispatchTime) {
             // didFinish is a network/document event, not proof that the first layout has been painted.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.034) { [weak self, weak webView] in
                 guard let self, let webView, !self.invalidated, webView === self.webView,
                       navigation === self.activeNavigation, self.rendering.revision == revision else { return }
                 webView.layoutIfNeeded()
+                let scroll = webView.scrollView
+                if (self.restoredProgress ?? 0) > 0, scroll.contentSize.height <= scroll.bounds.height, .now() < deadline {
+                    self.settleNavigation(webView, navigation: navigation, revision: revision, until: deadline)
+                    return
+                }
                 self.completeNavigation(webView, revision: revision)
             }
         }
 
         private func completeNavigation(_ webView: WKWebView, revision: UUID) {
             activeNavigation = nil
-            webView.isUserInteractionEnabled = true
+            let scroll = webView.scrollView
             if let progress = restoredProgress {
-                let scroll = webView.scrollView
-                scroll.setContentOffset(CGPoint(x: 0, y: progress * max(0, scroll.contentSize.height - scroll.bounds.height)), animated: false)
-                restoredProgress = nil
-                lastOffset = scroll.contentOffset.y
+                webView.isUserInteractionEnabled = false
+                restorePosition(progress, in: scroll)
+            } else {
+                webView.isUserInteractionEnabled = true
+                handleScroll(scroll)
             }
             #if DEBUG
             if !initialPositionApplied, DesignPreviewData.requestedScreen == "reader-pull-regression" {
@@ -608,13 +621,25 @@ struct ReaderWebView: UIViewRepresentable {
                 }
             }
             #endif
-            handleScroll(webView.scrollView)
-            revealPage { [weak self] in
-                guard let self, !self.invalidated, self.rendering.finish(revision) else { return }
+            revealPage { [weak self, weak webView] in
+                guard let self, let webView, !self.invalidated, self.rendering.finish(revision) else { return }
+                if let progress = self.restoredProgress {
+                    // WebKit can still adjust its scroll view while committing the first visible layout.
+                    self.restorePosition(progress, in: webView.scrollView)
+                    self.restoredProgress = nil
+                    self.handleScroll(webView.scrollView)
+                }
+                webView.isUserInteractionEnabled = true
                 self.renderTimeout?.cancel()
                 self.recovering = false
                 self.reportRendering()
             }
+        }
+
+        private func restorePosition(_ progress: CGFloat, in scroll: UIScrollView) {
+            let offset = progress * max(0, scroll.contentSize.height - scroll.bounds.height)
+            scroll.setContentOffset(CGPoint(x: 0, y: offset), animated: false)
+            lastOffset = scroll.contentOffset.y
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -734,11 +759,16 @@ struct ReaderWebView: UIViewRepresentable {
             reportRendering()
         }
 
-        private func handleScroll(_ scroll: UIScrollView) {
-            guard activeNavigation == nil, phase == .idle, rendering.failure == nil, !needsRecovery else { return }
-            let offset = scroll.contentOffset.y
+        private func readingProgress(in scroll: UIScrollView) -> CGFloat {
             let range = max(1, scroll.contentSize.height - scroll.bounds.height)
-            let fraction = min(1, max(0, offset / range))
+            return min(1, max(0, scroll.contentOffset.y / range))
+        }
+
+        private func handleScroll(_ scroll: UIScrollView) {
+            guard activeNavigation == nil, restoredProgress == nil, phase == .idle,
+                  rendering.failure == nil, !needsRecovery else { return }
+            let offset = scroll.contentOffset.y
+            let fraction = readingProgress(in: scroll)
             if parent.scenePhase == .active, scroll.contentSize.height > 0 {
                 lastReadPosition = (loadedContentID, fraction)
             }
