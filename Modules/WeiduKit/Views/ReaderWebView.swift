@@ -634,15 +634,14 @@ struct ReaderWebView: UIViewRepresentable {
         private func checkVisibleDocument() {
             guard rendering.failure == nil, phase == .idle, let web = webView else { return }
             let revision = rendering.revision
-            web.evaluateJavaScript("(document.querySelector('body h1')?.getClientRects().length || 0) > 0", in: nil, in: .defaultClient) { [weak self, weak web] result in
+            web.evaluateJavaScript("(document.querySelector('body h1')?.getClientRects().length || 0) > 0") { [weak self, weak web] value, error in
                 guard let self, let web, !self.invalidated, web === self.webView, self.parent.scenePhase == .active,
                       self.phase == .idle, self.rendering.revision == revision else { return }
-                switch result {
-                case .success(let hasTitle) where (hasTitle as? Bool) == false:
+                let webError = error as NSError?
+                let processTerminated = webError?.domain == WKErrorDomain &&
+                    webError?.code == WKError.Code.webContentProcessTerminated.rawValue
+                if (value as? Bool) == false || processTerminated {
                     self.recoverDocument()
-                case .failure(let error) where (error as? WKError)?.code == .webContentProcessTerminated:
-                    self.recoverDocument()
-                default: break
                 }
             }
         }

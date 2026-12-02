@@ -53,8 +53,13 @@ final class ReaderWebRecoveryTests: XCTestCase {
         XCTAssertNil(failure)
         XCTAssertTrue(restored.isUserInteractionEnabled)
         XCTAssertEqual(restored.scrollView.contentOffset.y, target, accuracy: 20)
-        let title = try await restored.evaluateJavaScript("document.querySelector('h1').textContent", in: nil, contentWorld: .defaultClient)
-        XCTAssertEqual(title as? String, "Cached article")
+        let title: String? = try await withCheckedThrowingContinuation { continuation in
+            restored.evaluateJavaScript("document.querySelector('h1').textContent") { value, error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume(returning: value as? String) }
+            }
+        }
+        XCTAssertEqual(title, "Cached article")
         coordinator.webViewWebContentProcessDidTerminate(original)
         XCTAssertTrue(restored.superview === container, "An old web view cannot disrupt the recovered reader")
     }
