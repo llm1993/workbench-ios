@@ -42,9 +42,11 @@ final class ReaderWebRecoveryTests: XCTestCase {
         try await waitFor { !loading && original.bounds.height > 0 && original.scrollView.contentSize.height > original.bounds.height }
         XCTAssertNil(failure)
         let scroll = original.scrollView
-        let target = (scroll.contentSize.height - scroll.bounds.height) * 0.45
+        let originalRange = scroll.contentSize.height - scroll.bounds.height
+        let target = originalRange * 0.45
         scroll.setContentOffset(CGPoint(x: 0, y: target), animated: false)
         XCTAssertEqual(scroll.contentOffset.y, target, accuracy: 1, "The original article must be scrolled before backgrounding")
+        let originalProgress = scroll.contentOffset.y / originalRange
 
         coordinator.update(reader(.inactive))
         coordinator.update(reader(.background))
@@ -53,10 +55,14 @@ final class ReaderWebRecoveryTests: XCTestCase {
         coordinator.update(reader(.active))
         let restored = try XCTUnwrap(container.subviews.compactMap { $0 as? WKWebView }.first)
         XCTAssertFalse(restored === original)
-        try await waitFor { !loading && restored.alpha == 1 }
+        let restoredScroll = restored.scrollView
+        try await waitFor { !loading && restored.alpha == 1 && restoredScroll.contentSize.height > restoredScroll.bounds.height }
         XCTAssertNil(failure)
         XCTAssertTrue(restored.isUserInteractionEnabled)
-        XCTAssertEqual(restored.scrollView.contentOffset.y, target, accuracy: 20)
+        // WebKit can use a different scrollable height when it lays out the recreated view.
+        let restoredRange = restoredScroll.contentSize.height - restoredScroll.bounds.height
+        let progress = restoredScroll.contentOffset.y / restoredRange
+        XCTAssertEqual(progress, originalProgress, accuracy: 0.01)
         let title: String? = try await withCheckedThrowingContinuation { continuation in
             restored.evaluateJavaScript("document.querySelector('h1').textContent") { value, error in
                 if let error { continuation.resume(throwing: error) }
